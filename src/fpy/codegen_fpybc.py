@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Union
 
 from typing import Callable
@@ -308,18 +308,27 @@ class GenerateFunctions(Visitor):
 
 
 class EmitterWithNodeInfo(Emitter):
-    """Stamps each emitted directive with the AST node that produced it, so
-    errors raised on a directive can point at a source line."""
+    """Stamps each emitted directive and jump with the AST node that produced
+    it, so errors raised on a directive can point at a source line and the
+    source map can say which statement each directive belongs to."""
 
     def emit(self, node: Ast, state: CompileState) -> list[Directive | Ir]:
         dirs = super().emit(node, state)
         # Nested emit calls run first, so an existing stamp is the more
-        # specific node. (Ir instances are frozen and are skipped; the
-        # directives they become carry no arguments worth locating.)
+        # specific node. Jumps are frozen Ir, so they are replaced with a
+        # stamped copy; ResolveLabels carries the stamp onto their directives.
+        stamped = []
         for dir in dirs:
-            if isinstance(dir, Directive) and dir.source_node is None:
-                dir.source_node = node
-        return dirs
+            if isinstance(dir, Directive):
+                if dir.source_node is None:
+                    dir.source_node = node
+            elif (
+                isinstance(dir, (IrGoto, IrIf, IrPushLabelOffset))
+                and dir.source_node is None
+            ):
+                dir = replace(dir, source_node=node)
+            stamped.append(dir)
+        return stamped
 
 
 class GenerateFunctionBody(EmitterWithNodeInfo):
@@ -762,8 +771,9 @@ class GenerateFunctionBody(EmitterWithNodeInfo):
             case_dirs = []
             # put the conditional on top of stack
             case_dirs.extend(self.emit(case[0], state))
-            # include if stmt (update the end idx later)
-            if_dir = IrIf(case_end_label)
+            # include if stmt (update the end idx later). It belongs to its
+            # case's condition, so an elif's jump maps to the elif's line.
+            if_dir = IrIf(case_end_label, source_node=case[0])
 
             case_dirs.append(if_dir)
             # include body
@@ -1468,21 +1478,24 @@ class ResolveLabels(IrPass):
                 label = dir.label.name
                 if label not in labels:
                     return BackendError(f"Unknown label {label}")
-                dirs.append(GotoDirective(labels[label]))
+                resolved = GotoDirective(labels[label])
             elif is_instance_compat(dir, IrIf):
                 label = dir.goto_if_false_label.name
                 if label not in labels:
                     return BackendError(f"Unknown label {label}")
-                dirs.append(IfDirective(labels[label]))
+                resolved = IfDirective(labels[label])
             elif is_instance_compat(dir, IrPushLabelOffset):
                 label = dir.label.name
                 if label not in labels:
                     return BackendError(f"Unknown label {label}")
-                dirs.append(
-                    PushValDirective(FpyValue(StackSizeType, labels[label]).serialize())
+                resolved = PushValDirective(
+                    FpyValue(StackSizeType, labels[label]).serialize()
                 )
             else:
                 dirs.append(dir)
+                continue
+            resolved.source_node = dir.source_node
+            dirs.append(resolved)
 
         return dirs
 

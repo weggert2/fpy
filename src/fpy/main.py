@@ -241,9 +241,11 @@ def compile_main(args: list[str] = None):
         dest="source_map",
         help=(
             "Also write a JSON source map of the fpybin to PATH: the binary's "
-            "CRC, and for each directive, in order, the file and line of the "
-            "statement that produced it (null if none). Only valid with "
-            "--emit fpybin."
+            "CRC; the file and line of every statement that is code, in the "
+            "sequence and the files it imports, including functions nothing "
+            "calls, which the fpybin leaves out; and for each directive, in "
+            "order, the file and line of the statement it belongs to (null if "
+            "none). Only valid with --emit fpybin."
         ),
     )
     arg_parser.add_argument(
@@ -352,7 +354,7 @@ def compile_main(args: list[str] = None):
         output_path.write_bytes(output_bytes)
         if parsed_args.source_map is not None:
             parsed_args.source_map.write_text(
-                json.dumps(fpybin_source_map(output, crc), indent=2) + "\n"
+                json.dumps(fpybin_source_map(state, output, crc), indent=2) + "\n"
             )
         print(
             f"{output_path}\nCRC {hex(crc)} size {human_readable_size(len(output_bytes))}"

@@ -11,7 +11,8 @@ from fpy.compiler import (
     fpybin_source_map,
     text_to_ast,
 )
-from fpy.state import get_base_compile_state
+from fpy.state import CompileState, get_base_compile_state
+from fpy.syntax import AstDef
 
 DICT = str(Path(__file__).parent / "RefTopologyDictionary.json")
 GOLDEN = Path(__file__).parent / "golden"
@@ -160,4 +161,157 @@ def test_source_map_entry_without_source_is_none():
     class Bare:
         source_node = None
 
-    assert fpybin_source_map([Bare()], 7) == {"crc": 7, "directives": [None]}
+    assert fpybin_source_map(CompileState(), [Bare()], 7) == {
+        "crc": 7,
+        "statements": [],
+        "directives": [None],
+    }
+
+
+def _analyze_for_map(source: str, path: str, monkeypatch, **state_args):
+    """Compile source as if from the file at path, returning the analysis state
+    and its source map."""
+    monkeypatch.setattr(fpy.error, "file_name", path)
+    state = get_base_compile_state(DICT, **state_args)
+    state = analyze_ast(text_to_ast(source), state)
+    directives, _ = analysis_to_fpybc_directives(state)
+    return state, fpybin_source_map(state, directives, 0)
+
+
+def _inside(inner, outer) -> bool:
+    """Whether inner's source starts inside outer's."""
+    start = (outer.meta.line, outer.meta.column)
+    end = (outer.meta.end_line, outer.meta.end_column)
+    position = (inner.meta.line, inner.meta.column)
+    return inner.meta.file_name == outer.meta.file_name and start <= position < end
+
+
+def _assert_statements_match_directives(state, source_map):
+    """The statements in the fpybin are exactly the lines its directives map
+    to: every statement outside an uncalled function makes a directive, and
+    every directive maps to a statement."""
+    uncalled = [
+        stmt
+        for stmt in state.source_stmts
+        if isinstance(stmt, AstDef) and stmt not in state.used_funcs
+    ]
+    in_uncalled = {
+        (stmt.meta.file_name, stmt.meta.line)
+        for stmt in state.source_stmts
+        if any(_inside(stmt, d) for d in uncalled)
+    }
+    statements = {(e["file"], e["line"]) for e in source_map["statements"]}
+    located = {(e["file"], e["line"]) for e in source_map["directives"] if e}
+    assert located == statements - in_uncalled
+
+
+# Every kind of statement, including ones that make no directives, span more
+# than one line, or are left out of the fpybin.
+EVERY_STATEMENT = """\
+# a comment
+x: I64 = 1
+y: I64 = (x +
+          x)
+def called(a: I64) -> I64:
+    b: I64 = a + 1
+    return b
+def uncalled(a: I64) -> I64:
+    return a * 2
+
+if x == 2:
+    pass
+elif (x ==
+      1):
+    x = called(x)
+else:
+    x = 4
+for i in 0 .. 3:
+    if i == 0:
+        continue
+    pass
+while y < 5:
+    y += 1
+    if y == 4:
+        break
+check y > 0 timeout Fw.TimeIntervalValue(1, 0) persist Fw.TimeIntervalValue(0, 0) period Fw.TimeIntervalValue(0, 100000):
+    CdhCore.cmdDisp.CMD_NO_OP()
+timeout:
+    assert False, 1
+5
+assert x == 2
+"""
+
+
+def test_source_map_statements(monkeypatch):
+    """`statements` lists the first line of each statement that is code,
+    including those in uncalled functions, and leaves out comments, `pass`,
+    `def`, `else:`, `timeout:`, constant expressions and continuation lines.
+    Each directive maps to its statement's first line, including `elif`
+    conditions and `break`/`continue` jumps."""
+    path = "/seq/every.fpy"
+    state, source_map = _analyze_for_map(EVERY_STATEMENT, path, monkeypatch)
+
+    statements = {e["line"] for e in source_map["statements"] if e["file"] == path}
+    assert statements == {
+        2,
+        3,
+        6,
+        7,
+        9,
+        11,
+        13,
+        15,
+        17,
+        18,
+        19,
+        20,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        29,
+        31,
+    }
+    located = {e["line"] for e in source_map["directives"] if e}
+    assert located == statements - {9}  # uncalled() isn't in the fpybin
+    _assert_statements_match_directives(state, source_map)
+
+
+@pytest.mark.parametrize(
+    "golden", sorted(GOLDEN.glob("*.fpy")), ids=lambda path: path.stem
+)
+def test_source_map_statements_match_golden(golden, monkeypatch):
+    state, source_map = _analyze_for_map(golden.read_text(), str(golden), monkeypatch)
+    _assert_statements_match_directives(state, source_map)
+
+
+def test_source_map_statements_in_imported_file(tmp_path, monkeypatch):
+    """Statements in an imported file are listed, including those of the
+    functions nothing calls, which the fpybin leaves out."""
+    lib = tmp_path / "lib.fpy"
+    lib.write_text(
+        "def bump(x: U64) -> U64:\n"
+        "    return x + 1\n"
+        "def unused(x: U64) -> U64:\n"
+        "    y: U64 = x\n"
+        "    return y\n"
+    )
+    driver = str(tmp_path / "driver.fpy")
+    state, source_map = _analyze_for_map(
+        "from .lib import bump\nassert bump(1) == 2\n",
+        driver,
+        monkeypatch,
+        main_file_dir=str(tmp_path),
+        main_file_path=driver,
+    )
+
+    lib_path = str(lib.resolve())
+    assert {(e["file"], e["line"]) for e in source_map["statements"]} == {
+        (driver, 2),
+        (lib_path, 2),
+        (lib_path, 4),
+        (lib_path, 5),
+    }
+    _assert_statements_match_directives(state, source_map)

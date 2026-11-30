@@ -392,6 +392,10 @@ def test_compile_main_source_map(tmp_path):
     assert {e["file"] for e in source_map["directives"] if e is not None} == {
         str(input_path)
     }
+    assert source_map["statements"] == [
+        {"file": str(input_path), "line": 1},
+        {"file": str(input_path), "line": 2},
+    ]
 
 
 def test_compile_main_source_map_requires_fpybin(tmp_path, capsys):

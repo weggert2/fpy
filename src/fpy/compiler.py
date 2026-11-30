@@ -60,7 +60,19 @@ from fpy.imports import (
     ConstructAst,
     WarnImportUnderscore,
 )
-from fpy.syntax import AstBlock, FpyTransformer, PythonIndenter
+from fpy.syntax import (
+    Ast,
+    AstBlock,
+    AstDef,
+    AstElif,
+    AstExpr,
+    AstFuncCall,
+    AstImport,
+    AstPass,
+    AstSequenceMetadata,
+    FpyTransformer,
+    PythonIndenter,
+)
 from fpy.types import (
     DEFAULT_MAX_DIRECTIVE_SIZE,
     DEFAULT_MAX_DIRECTIVES_COUNT,
@@ -75,6 +87,7 @@ from fpy.types import (
     TIME_INTERVAL,
     TIME_BASE,
     FpyType,
+    is_instance_compat,
 )
 from fpy.state import (
     CompileState,
@@ -225,6 +238,11 @@ def analyze_ast(body: AstBlock, state: CompileState) -> CompileState:
     if len(state.errors) != 0:
         raise state.errors[0]
 
+    # The source map's statements are the ones the user wrote, so collect them
+    # before desugaring rewrites `for`, `check` and `+=`.
+    for block in [body, *state.imported_blocks]:
+        _CollectStatements().run(block, state)
+
     # Wrap the program in the library root block: builtin library, the main
     # program (state.main_block), and every imported sequence as sibling
     # children. All later passes run on state.root_block.
@@ -355,28 +373,105 @@ def analysis_to_fpybc_directives(
     return ir, state.this_seq_arg_specs
 
 
-def fpybin_source_map(directives: list[Directive], crc: int) -> dict:
-    """Describe where in the source each directive of an fpybin came from, as a
-    JSON-serializable object.
+class _CollectStatements(Visitor):
+    """Appends every statement under the start node to state.source_stmts:
+    each block's statements, and each `elif` clause."""
 
-    `crc` is the fpybin's CRC, so a map can be matched to the binary it
-    describes. `directives` holds one entry per directive, in order: the file
-    and 1-based line of the statement that produced it, or None if it was not
-    produced by a statement in a file (e.g. one a block generates for itself,
-    such as the main sequence's frame allocation and exit). File paths are as
-    the compiler recorded them; relative paths are relative to the compiler's
+    def visit_AstBlock(self, node: AstBlock, state: CompileState):
+        state.source_stmts.extend(
+            stmt for stmt in node.stmts if not isinstance(stmt, AstBlock)
+        )
+
+    def visit_AstElif(self, node: AstElif, state: CompileState):
+        state.source_stmts.append(node)
+
+
+def _is_code(stmt: Ast, state: CompileState) -> bool:
+    """Whether a statement is code: whether the compiler generates directives
+    for it. Every statement is, except `pass`, `def`, imports, `sequence(...)`
+    metadata, and expressions (other than calls) with a constant value, which
+    do nothing and are dropped."""
+    if isinstance(stmt, (AstPass, AstDef, AstImport, AstSequenceMetadata)):
+        return False
+    if isinstance(stmt, AstFuncCall) or not is_instance_compat(stmt, AstExpr):
+        return True
+    return stmt.id is None or state.const_expr_values.get(stmt) is None
+
+
+def _span(node: Ast) -> tuple[str, tuple[int, int], tuple[int, int]] | None:
+    """Return the file of a node and the (line, column) it starts at and ends
+    before, or None if it has no position in a file."""
+    meta = getattr(node, "meta", None)
+    try:
+        start = (meta.line, meta.column)
+        end = (meta.end_line, meta.end_column)
+        file_name = meta.file_name
+    except AttributeError:
+        return None
+    if file_name is None or None in (*start, *end):
+        return None
+    return file_name, start, end
+
+
+def fpybin_source_map(
+    state: CompileState, directives: list[Directive], crc: int
+) -> dict:
+    """Describe where in the source each directive of an fpybin came from, as a
+    JSON-serializable object with three keys:
+
+    - `crc`: the fpybin's CRC, so a map can be matched to the binary it
+      describes.
+    - `statements`: the file and 1-based line of every statement that is code,
+      in the sequence and the files it imports, whether or not the fpybin
+      contains it (it leaves out functions nothing calls). A statement is code
+      unless it's `pass`, a `def`, an import, `sequence(...)` metadata, or an
+      expression with a constant value. `elif` clauses are statements; `else:`
+      and `timeout:` aren't.
+    - `directives`: one entry per directive, in order: the file and line of the
+      statement it belongs to, the innermost statement that is code whose
+      source contains the code that produced it, so it is always one of
+      `statements`. None if there isn't one (like the main sequence's frame
+      allocation and exit, or code in the builtin library).
+
+    Call this after analysis_to_fpybc_directives. File paths are as the
+    compiler recorded them; relative paths are relative to the compiler's
     working directory."""
-    entries = []
-    for directive in directives:
-        node = directive.source_node
-        meta = getattr(node, "meta", None)
-        file_name = getattr(meta, "file_name", None)
-        line = getattr(meta, "line", None)
-        if isinstance(node, AstBlock) or file_name is None or line is None:
-            entries.append(None)
-        else:
-            entries.append({"file": file_name, "line": line})
-    return {"crc": crc, "directives": entries}
+    code = {}
+    for stmt in state.source_stmts:
+        span = _span(stmt)
+        if span is not None and _is_code(stmt, state):
+            file_name, start, end = span
+            code.setdefault(file_name, []).append((start, end))
+
+    lines = {}
+
+    def statement_line(node: Ast) -> dict | None:
+        if isinstance(node, AstBlock) or (span := _span(node)) is None:
+            return None
+        file_name, position, _ = span
+        if (file_name, position) not in lines:
+            starts = [
+                start
+                for start, end in code.get(file_name, [])
+                if start <= position < end
+            ]
+            # Statements nest, so the innermost one starts last.
+            lines[file_name, position] = max(starts)[0] if starts else None
+        line = lines[file_name, position]
+        return None if line is None else {"file": file_name, "line": line}
+
+    statements = sorted(
+        {
+            (file_name, start[0])
+            for file_name, spans in code.items()
+            for start, _ in spans
+        }
+    )
+    return {
+        "crc": crc,
+        "statements": [{"file": f, "line": line} for f, line in statements],
+        "directives": [statement_line(d.source_node) for d in directives],
+    }
 
 
 @dataclass(frozen=True)
@@ -422,7 +517,7 @@ def compile_to_fpybin(
     output_bytes, crc = serialize_directives(
         directives, arg_specs, max_directive_size=state.max_directive_size
     )
-    return FpybinCompile(output_bytes, crc, fpybin_source_map(directives, crc))
+    return FpybinCompile(output_bytes, crc, fpybin_source_map(state, directives, crc))
 
 
 def analysis_to_llvm_module(

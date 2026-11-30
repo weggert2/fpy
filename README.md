@@ -724,7 +724,10 @@ Some useful compiler flags are:
 
 * `--emit {fpybin,fpyasm,llvm-ir,wasm,wat}`: output format. Defaults to `fpybin` (binary fpy bytecode); `fpyasm` emits human-readable bytecode assembly, and `llvm-ir`/`wasm`/`wat` emit the LLVM/WebAssembly backend outputs.
 * `--ignore` / `--error`: comma-separated warning types (or `all`) to silence or promote to hard errors.
-* `--source-map PATH`: write the binary's source map to `PATH` as JSON (only with `--emit fpybin`). The map holds the binary's CRC and, for each directive in order, the `file` and `line` of the statement that produced it (`null` if none).
+* `--source-map PATH`: write the binary's source map to `PATH` as JSON (only with `--emit fpybin`), for tools like coverage. The map holds:
+  * `crc`: the binary's CRC.
+  * `statements`: the `file` and `line` of every statement that is code, in the sequence and the files it imports, whether or not the binary contains it (it leaves out functions nothing calls). Every statement is code except `pass`, `def`, imports, `sequence(...)`, and expressions with a constant value. `elif` clauses count; `else:` and `timeout:` don't.
+  * `directives`: for each directive in order, the `file` and `line` of the statement it belongs to (`null` if none). A statement spanning several lines is always its first line.
 * `--debug`: print a stack trace of where each compile error is generated.
 
 ### `fprime-fpy-cmd`

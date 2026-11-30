@@ -117,6 +117,9 @@ class CompileState:
     _build_root_block installs them as children of the library `root`
     (siblings of `main_block`), making each "a sibling of the main sequence's
     block": an isolated scope block that does not execute inline."""
+    source_stmts: list = field(default_factory=list, repr=False)
+    """every statement in the main sequence and the sequences it imports, as
+    parsed (before desugaring), collected by analyze_ast for the source map"""
     parent_map: dict[Ast, Ast] = field(default_factory=dict, repr=False)
     """map of each node to its parent node in the AST"""
     enclosing_scope: dict[Ast, Scope] = field(default_factory=dict, repr=False)
